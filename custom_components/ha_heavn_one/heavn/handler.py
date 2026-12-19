@@ -162,7 +162,7 @@ class HeavnOneProtocolHandler():
     
     def reqSetUtcTime(self, dt=None):
         if not dt:
-            dt = datetime.datetime.utcnow()
+            dt = datetime.datetime.now(datetime.UTC)
         pr = dt.strftime('%H%M%S')
         return self._buildCommand(self.SET_UTC_TIME, pr)
         
@@ -247,7 +247,7 @@ class HeavnOneProtocolHandler():
     
     def reqManualScene(self, scene):
         cmd = ''
-        for s in range(0, self.SIDES):
+        for s in range(len(self.SIDES)):
             temp = int(scene[(s * 2) + 1])
             intensity = int(scene[(s * 2) + 0])
             cmd += self.PREFIX + self.COMMAND_SIDE_MANUAL_SET + self._padInteger(s, 2) + self._padInteger(intensity, 3) + self._padInteger(temp, 3)
@@ -256,7 +256,7 @@ class HeavnOneProtocolHandler():
     
     def reqSetPreset(self, scene):
         cmd = ''
-        for s in range(0, self.SIDES):
+        for s in range(len(self.SIDES)):
             temp = int(scene[(s * 2) + 1])
             intensity = int(scene[(s * 2) + 0])
             cmd += self.PREFIX + self.SET_PRESET_DATA + '1' + str(s) + self._padInteger(intensity, 3) + self._padInteger(temp, 3)
@@ -363,6 +363,8 @@ class HeavnOneProtocolHandler():
             return self.onTemperature(cmd[3:])
         elif cmd[1:4] == self.GET_METRICS_GET_TEMPERATURE:
             return self.onTemperature(cmd[4:])
+        elif cmd[1:4] == self.GET_METRICS_GET_TIMESTAMP:
+            return self.onMetricsTimestamp(cmd[4:])
         elif cmd[1:3] == self.GET_AIR_QUALITY_LED_ENABLED:
             return self.onAirQualityLEDReceived(cmd[3:])
         elif cmd[1:3] == self.GET_LIGHT_SENSOR:
@@ -384,6 +386,11 @@ class HeavnOneProtocolHandler():
         bio = int(bioStr)
         left = int(leftStr)
         self.onIntensityChanged(right, bio, left)
+        return HeavnOneData(
+            self.SET_INTENSITY,
+            'dict',
+            {'up': left, 'bio': bio, 'down': right},
+        )
 
     def onButtonStateReceived(self, value):
         # 1111
@@ -399,10 +406,16 @@ class HeavnOneProtocolHandler():
             butBioEnabled,
             butRightEnabled
         ))
+        return HeavnOneData(
+            self.GET_TOP_MID_BOT,
+            'dict',
+            {'up': butLeftEnabled, 'bio': butBioEnabled, 'down': butRightEnabled},
+        )
 
     def onVersion(self, value):
         logging.info('Firmware version: {:s}'.format(value))
         self.firmwareVersion = value
+        return HeavnOneData(self.GET_VERSION, 'str', value)
 
     def onName(self, value):
         logging.info('Lamp name: {:s}'.format(value))
@@ -560,12 +573,14 @@ class HeavnOneProtocolHandler():
         # Example: 030.46
         floatValue = float(value)
         logging.info('CO2 value read: {:.2f}'.format(floatValue))
-        
+        return HeavnOneData(self.GET_CO2, 'float', floatValue)
+
     def onCO2AccuracyReceived(self, value):
         # It seems to be a BME680
         # Example: 0-3
         intVal = int(value)
         logging.info('CO2 Accuracy value read: {:d}'.format(intVal))
+        return HeavnOneData(self.GET_CO2_ACCURACY, 'int', intVal)
     
     def onAirQualityLEDReceived(self, value):
         # Example: 1
@@ -576,26 +591,35 @@ class HeavnOneProtocolHandler():
         # Example: 030.46
         floatValue = float(value)
         logging.info('Humidity read: {:.2f}'.format(floatValue))
+        return HeavnOneData(self.GET_HUMIDITY, 'float', floatValue)
 
     def onPressure(self, value):
-        # Example: 097796
+        # Example: 097796 (in Pa)
         intValue = int(value)
         logging.info('Pressure value read: {:d}'.format(intValue))
-        
+        # convert Pa to mbar (hPa) for the pressure sensor device class
+        return HeavnOneData(self.GET_PRESSURE, 'float', round(intValue / 100.0, 2))
+
     def onTemperature(self, value):
         # Example: 030.46
         floatValue = float(value)
         logging.info('Temperature value read: {:.2f}'.format(floatValue))
-        
+        return HeavnOneData(self.GET_TEMPERATURE, 'float', floatValue)
+
     def onLightSensor(self, value):
         # Example: 030.46
         floatValue = float(value)
         logging.info('Light sensor value read: {:.2f}'.format(floatValue))
-    
+        return HeavnOneData(self.GET_LIGHT_SENSOR, 'float', floatValue)
+
     def onManualMode(self, value):
         # Example: 0 = false, 1 = true
         intVal = int(value)
         logging.info('Manual mode value read: {:d}'.format(intVal))
+        return HeavnOneData(self.GET_MANUAL_MODE_ENABLED, 'int', intVal)
+
+    def onMetricsTimestamp(self, value):
+        return HeavnOneData(self.GET_METRICS_GET_TIMESTAMP, 'str', value)
     
     def onPresetData(self, value):
         # Example: 10100060

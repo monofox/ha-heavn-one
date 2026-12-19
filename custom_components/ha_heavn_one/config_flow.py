@@ -1,4 +1,4 @@
-"""Config flow for RD200 BlE integration."""
+"""Config flow for the HEAVN One BLE integration."""
 
 from __future__ import annotations
 
@@ -6,20 +6,19 @@ import dataclasses
 import logging
 from typing import Any
 
-from .heavn import RD200BluetoothDeviceData, RD200Device
+from .heavn import HeavnOneBluetoothDeviceData, HeavnOneDevice
 from bleak import BleakError
-import voluptuous as vol
+import probatio
 
 from homeassistant.components import bluetooth
 from homeassistant.components.bluetooth import (
-    BluetoothServiceInfo,
+    BluetoothServiceInfoBleak,
     async_discovered_service_info,
 )
-from homeassistant.config_entries import ConfigFlow
+from homeassistant.config_entries import ConfigFlow, ConfigFlowResult
 from homeassistant.const import CONF_ADDRESS
-from homeassistant.data_entry_flow import FlowResult
 
-from .const import DOMAIN
+from .const import DOMAIN, UART_SERVICE_UUID
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -29,14 +28,14 @@ class Discovery:
     """A discovered bluetooth device."""
 
     name: str
-    discovery_info: BluetoothServiceInfo
-    device: RD200Device
+    discovery_info: BluetoothServiceInfoBleak
+    device: HeavnOneDevice
 
 
-def get_name(device: RD200Device) -> str:
+def get_name(device: HeavnOneDevice) -> str:
     """Generate name with identifier for device."""
 
-    return f"{device.name}"
+    return device.name or device.address
 
 
 class HeavnOneDeviceUpdateError(Exception):
@@ -54,8 +53,8 @@ class HeavnOneConfigFlow(ConfigFlow, domain=DOMAIN):
         self._discovered_devices: dict[str, Discovery] = {}
 
     async def _get_device_data(
-        self, discovery_info: BluetoothServiceInfo
-    ) -> RD200Device:
+        self, discovery_info: BluetoothServiceInfoBleak
+    ) -> HeavnOneDevice:
         ble_device = bluetooth.async_ble_device_from_address(
             self.hass, discovery_info.address
         )
@@ -63,13 +62,17 @@ class HeavnOneConfigFlow(ConfigFlow, domain=DOMAIN):
             _LOGGER.debug("no ble_device in _get_device_data")
             raise HeavnOneDeviceUpdateError("No ble_device")
 
-        rd200 = RD200BluetoothDeviceData(_LOGGER)
+        heavn = HeavnOneBluetoothDeviceData(_LOGGER)
 
         try:
-            data = await rd200.update_device(ble_device)
-            data.name = discovery_info.advertisement.local_name
+            data = await heavn.update_device(ble_device)
+            data.name = (
+                discovery_info.advertisement.local_name
+                or ble_device.name
+                or discovery_info.address
+            )
             data.address = discovery_info.address
-            data.identifier = discovery_info.advertisement.local_name
+            data.identifier = discovery_info.advertisement.local_name or ""
         except BleakError as err:
             _LOGGER.error(
                 "Error connecting to and getting data from %s: %s",
@@ -85,8 +88,8 @@ class HeavnOneConfigFlow(ConfigFlow, domain=DOMAIN):
         return data
 
     async def async_step_bluetooth(
-        self, discovery_info: BluetoothServiceInfo
-    ) -> FlowResult:
+        self, discovery_info: BluetoothServiceInfoBleak
+    ) -> ConfigFlowResult:
         """Handle the bluetooth discovery step."""
         _LOGGER.debug("Discovered BT device: %s", discovery_info)
         await self.async_set_unique_id(discovery_info.address)
@@ -107,11 +110,12 @@ class HeavnOneConfigFlow(ConfigFlow, domain=DOMAIN):
 
     async def async_step_bluetooth_confirm(
         self, user_input: dict[str, Any] | None = None
-    ) -> FlowResult:
+    ) -> ConfigFlowResult:
         """Confirm discovery."""
         if user_input is not None:
             return self.async_create_entry(
-                title=self.context["title_placeholders"]["name"], data={}
+                title=self.context["title_placeholders"]["name"],
+                data={CONF_ADDRESS: self._discovered_device.discovery_info.address},
             )
 
         self._set_confirm_only()
@@ -122,7 +126,7 @@ class HeavnOneConfigFlow(ConfigFlow, domain=DOMAIN):
 
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
-    ) -> FlowResult:
+    ) -> ConfigFlowResult:
         """Handle the user step to pick discovered device."""
         if user_input is not None:
             address = user_input[CONF_ADDRESS]
@@ -136,7 +140,9 @@ class HeavnOneConfigFlow(ConfigFlow, domain=DOMAIN):
 
             self._discovered_device = discovery
 
-            return self.async_create_entry(title=discovery.name, data={})
+            return self.async_create_entry(
+                title=discovery.name, data={CONF_ADDRESS: address}
+            )
 
         current_addresses = self._async_current_ids()
         for discovery_info in async_discovered_service_info(self.hass):
@@ -144,39 +150,28 @@ class HeavnOneConfigFlow(ConfigFlow, domain=DOMAIN):
             if address in current_addresses or address in self._discovered_devices:
                 continue
 
-            ##
-
-            if discovery_info.advertisement.local_name is None:
-                continue
-
+            # A HEAVN One either advertises the UART service UUID or a
+            # local name starting with "HEAVN".
+            local_name = discovery_info.advertisement.local_name or ""
             if not (
-                discovery_info.advertisement.local_name.startswith("FR:RU")
-                or discovery_info.advertisement.local_name.startswith("FR:RE")
-                or discovery_info.advertisement.local_name.startswith("FR:GI")
-                or discovery_info.advertisement.local_name.startswith("FR:H")
-                or discovery_info.advertisement.local_name.startswith("FR:R2")
-                or discovery_info.advertisement.local_name.startswith("FR:RD")
-                or discovery_info.advertisement.local_name.startswith("FR:GL")
-                or discovery_info.advertisement.local_name.startswith("FR:GJ")
-                or discovery_info.advertisement.local_name.startswith("FR:I")
+                UART_SERVICE_UUID.lower()
+                in [u.lower() for u in discovery_info.service_uuids]
+                or local_name.upper().startswith("HEAVN")
             ):
                 continue
 
-            _LOGGER.debug("Found My Device")
-            _LOGGER.debug("RD2000 Discovery address: %s", address)
-            _LOGGER.debug("RD2000 Man Data: %s", discovery_info.manufacturer_data)
-            _LOGGER.debug("RD2000 advertisement: %s", discovery_info.advertisement)
-            _LOGGER.debug("RD2000 device: %s", discovery_info.device)
-            _LOGGER.debug("RD2000 service data: %s", discovery_info.service_data)
-            _LOGGER.debug("RD2000 service uuids: %s", discovery_info.service_uuids)
-            _LOGGER.debug("RD2000 rssi: %s", discovery_info.rssi)
-            _LOGGER.debug(
-                "RD2000 advertisement: %s", discovery_info.advertisement.local_name
-            )
+            _LOGGER.debug("Found HEAVN One candidate")
+            _LOGGER.debug("Discovery address: %s", address)
+            _LOGGER.debug("Man Data: %s", discovery_info.manufacturer_data)
+            _LOGGER.debug("advertisement: %s", discovery_info.advertisement)
+            _LOGGER.debug("device: %s", discovery_info.device)
+            _LOGGER.debug("service data: %s", discovery_info.service_data)
+            _LOGGER.debug("service uuids: %s", discovery_info.service_uuids)
+            _LOGGER.debug("rssi: %s", discovery_info.rssi)
             try:
                 device = await self._get_device_data(discovery_info)
             except HeavnOneDeviceUpdateError:
-                return self.async_abort(reason="cannot_connect")
+                continue
             except Exception:  # pylint: disable=broad-except
                 return self.async_abort(reason="unknown")
             name = get_name(device)
@@ -191,9 +186,9 @@ class HeavnOneConfigFlow(ConfigFlow, domain=DOMAIN):
         }
         return self.async_show_form(
             step_id="user",
-            data_schema=vol.Schema(
+            data_schema=probatio.Schema(
                 {
-                    vol.Required(CONF_ADDRESS): vol.In(titles),
+                    probatio.Required(CONF_ADDRESS): probatio.In(titles),
                 },
             ),
         )

@@ -1,13 +1,12 @@
-"""Support for rd200 ble sensors."""
+"""Support for HEAVN One BLE sensors."""
 
 from __future__ import annotations
 
 import logging
-import dataclasses
 
+from . import HeavnOneConfigEntry, heavn_device_info
 from .heavn import HeavnOneDevice
 
-from homeassistant import config_entries
 from homeassistant.components.sensor import (
     SensorDeviceClass,
     SensorEntity,
@@ -15,77 +14,76 @@ from homeassistant.components.sensor import (
     SensorStateClass,
 )
 from homeassistant.const import (
-    CONCENTRATION_PARTS_PER_BILLION,
-    CONCENTRATION_PARTS_PER_MILLION,
-    LIGHT_LUX,
     PERCENTAGE,
     UnitOfPressure,
     UnitOfTemperature,
-    UnitOfTime,
 )
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.device_registry import CONNECTION_BLUETOOTH
-from homeassistant.helpers.entity import DeviceInfo, EntityCategory
+from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.typing import StateType
 from homeassistant.helpers.update_coordinator import (
     CoordinatorEntity,
     DataUpdateCoordinator,
 )
-from homeassistant.util.unit_system import METRIC_SYSTEM
-
-from .const import DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
 
-SENSORS_MAPPING_TEMPLATE: dict[str, SensorEntityDescription] = {
-    "name": SensorEntityDescription(
-        key="name",
-        name="Name",
-        state_class=SensorStateClass.MEASUREMENT,
-        icon="mdi:radioactive",
-    ),
-    "serial_number": SensorEntityDescription(
-        key="serial_number",
-        name="Serial number",
-        state_class=SensorStateClass.MEASUREMENT,
-        icon="mdi:radioactive",
-    ),
+SENSORS: dict[str, SensorEntityDescription] = {
     "temperature": SensorEntityDescription(
         key="temperature",
         device_class=SensorDeviceClass.TEMPERATURE,
         native_unit_of_measurement=UnitOfTemperature.CELSIUS,
-        name="Temperature",
+        state_class=SensorStateClass.MEASUREMENT,
     ),
     "humidity": SensorEntityDescription(
         key="humidity",
         device_class=SensorDeviceClass.HUMIDITY,
         native_unit_of_measurement=PERCENTAGE,
-        name="Humidity",
+        state_class=SensorStateClass.MEASUREMENT,
     ),
     "pressure": SensorEntityDescription(
         key="pressure",
         device_class=SensorDeviceClass.PRESSURE,
         native_unit_of_measurement=UnitOfPressure.MBAR,
-        name="Pressure",
+        state_class=SensorStateClass.MEASUREMENT,
+    ),
+    "co2": SensorEntityDescription(
+        key="co2",
+        device_class=SensorDeviceClass.CO2,
+        native_unit_of_measurement="ppm",
+        state_class=SensorStateClass.MEASUREMENT,
+    ),
+    "co2_accuracy": SensorEntityDescription(
+        key="co2_accuracy",
+        translation_key="co2_accuracy",
+        state_class=SensorStateClass.MEASUREMENT,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        icon="mdi:molecule-co2",
+    ),
+    "illuminance": SensorEntityDescription(
+        key="illuminance",
+        device_class=SensorDeviceClass.ILLUMINANCE,
+        native_unit_of_measurement="lx",
+        state_class=SensorStateClass.MEASUREMENT,
     ),
 }
 
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    entry: config_entries.ConfigEntry,
+    entry: HeavnOneConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
 
-    coordinator: DataUpdateCoordinator[HeavnOneDevice] = hass.data[DOMAIN][entry.entry_id]
+    coordinator: DataUpdateCoordinator[HeavnOneDevice] = (
+        entry.runtime_data.coordinator
+    )
 
-    # we need to change some units
-    sensors_mapping = SENSORS_MAPPING_TEMPLATE.copy()
     entities = []
     _LOGGER.debug("got sensors: %s", coordinator.data.sensors)
     for sensor_type, sensor_value in coordinator.data.sensors.items():
-        if sensor_type not in sensors_mapping:
+        if sensor_type not in SENSORS:
             _LOGGER.debug(
                 "Unknown sensor type detected: %s, %s",
                 sensor_type,
@@ -93,7 +91,7 @@ async def async_setup_entry(
             )
             continue
         entities.append(
-            HeavnOneSensor(coordinator, coordinator.data, sensors_mapping[sensor_type])
+            HeavnOneSensor(coordinator, coordinator.data, SENSORS[sensor_type])
         )
 
     async_add_entities(entities)
@@ -111,29 +109,10 @@ class HeavnOneSensor(CoordinatorEntity[DataUpdateCoordinator[HeavnOneDevice]], S
         super().__init__(coordinator)
         self.entity_description = entity_description
 
-        name = f"{device.name} {device.identifier}"
-
-        self._attr_unique_id = f"{name}_{entity_description.key}"
-
-        self._id = device.address
-        self._attr_device_info = DeviceInfo(
-            connections={
-                (
-                    CONNECTION_BLUETOOTH,
-                    device.address,
-                )
-            },
-            name=name,
-            manufacturer="HEAVN",
-            model="HEAVN One",
-            hw_version=device.hw_version,
-            sw_version=device.sw_version,
-        )
+        self._attr_unique_id = f"{device.address}_{entity_description.key}"
+        self._attr_device_info = heavn_device_info(device)
 
     @property
     def native_value(self) -> StateType:
         """Return the value reported by the sensor."""
-        try:
-            return self.coordinator.data.sensors[self.entity_description.key]
-        except KeyError:
-            return None
+        return self.coordinator.data.sensors.get(self.entity_description.key)
