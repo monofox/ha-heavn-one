@@ -79,7 +79,7 @@ class HeavnOneDevice:
     def __init__(self) -> None:
         self._handler = HeavnOneProtocolHandler()
         self._send_queue: asyncio.Queue[bytes | None] = asyncio.Queue()
-        self._callbacks: dict[str, Callable[[HeavnOneData], None]] = {}
+        self._callbacks: dict[str, list[Callable[[HeavnOneData], None]]] = {}
         self._client: BleakClient | None = None
         self._ble_device: BLEDevice | None = None
         self._info_complete = asyncio.Event()
@@ -120,8 +120,16 @@ class HeavnOneDevice:
             if dataPoint is None:
                 continue
 
-            with contextlib.suppress(KeyError):
-                self._callbacks[dataPoint.cmd](dataPoint)
+            for callback in self._callbacks.get(dataPoint.cmd, ()):
+                try:
+                    callback(dataPoint)
+                except Exception:  # noqa: BLE001
+                    _LOGGER.exception(
+                        "(%s) Callback for %s failed", self.address, dataPoint.cmd
+                    )
+
+            if key := CMD_TO_SENSOR_KEY.get(dataPoint.cmd):
+                self.sensors[key] = dataPoint.dataValue
 
             # specific data should be updated directly here.
             if dataPoint.cmd == self._handler.GET_NAME:
@@ -147,7 +155,7 @@ class HeavnOneDevice:
         self, cmdtype: str, callback: Callable[[HeavnOneData], None]
     ) -> None:
         """Register a callback to be fired when a response for cmdtype arrives."""
-        self._callbacks[cmdtype] = callback
+        self._callbacks.setdefault(cmdtype, []).append(callback)
 
     async def connect(self, device: BLEDevice) -> None:
         """Connect to the device and subscribe to the UART characteristic."""
@@ -192,16 +200,31 @@ class HeavnOneDevice:
 
     async def _collect_metrics(self) -> None:
         """Collect static info once, then poll metrics periodically."""
-        self.queue_send(self._handler.reqButtonStates())
-        self.queue_send(self._handler.reqGetSunCycleTime())
-        self.queue_send(self._handler.reqGetSunDownAndDawn())
-        self.queue_send(self._handler.reqCoffeeRelaxActivity())
-        self.queue_send(self._handler.reqUtcTime())
+        handler = self._handler
+        # One-time / slow-changing data
+        self.queue_send(handler.reqGetSunCycleTime())
+        self.queue_send(handler.reqGetSunDownAndDawn())
+        self.queue_send(handler.reqCoffeeRelaxActivity())
+        self.queue_send(handler.reqUtcTime())
+        self.queue_send(handler.reqGetUtcOffset())
+        self.queue_send(handler.reqGetPresence())
+        self.queue_send(handler.reqGetLoadedPreset())
+        self.queue_send(handler.reqGetAirQualityLED())
+        self.queue_send(handler.reqGetGestureSensorsEnabled())
+        self.queue_send(handler.reqGetBluetoothAutoOff())
+        self.queue_send(handler.reqGetCoworkingMode())
+        for side in range(len(handler.SIDES)):
+            self.queue_send(handler.reqGetSideManual(side))
         while True:
-            self.queue_send(self._handler.reqGetMetrics())
-            self.queue_send(self._handler.reqAirQualityLED())
-            self.queue_send(self._handler.reqLightSensor())
-            self.queue_send(self._handler.reqGetManualModeState())
+            self.queue_send(handler.reqGetMetrics())
+            self.queue_send(handler.reqAirQualityLED())
+            self.queue_send(handler.reqLightSensor())
+            self.queue_send(handler.reqGetManualModeState())
+            self.queue_send(handler.reqGetMovement())
+            self.queue_send(handler.reqButtonStates())
+            self.queue_send(handler.reqQueryIntensity())
+            self.queue_send(handler.reqGetLightOnTime())
+            self.queue_send(handler.reqGetPoweredOnTime())
             await asyncio.sleep(METRICS_INTERVAL)
 
     async def run(self) -> None:

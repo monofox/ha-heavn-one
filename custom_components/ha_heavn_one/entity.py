@@ -89,11 +89,18 @@ class HeavnOneSwitchEntity(HeavnOneEntity, SwitchEntity):
 
     async def async_turn_on(self, **kwargs):
         """Turn the entity on."""
-        if self.entity_description.command_type == self.device.handler.GET_MANUAL_MODE_ENABLED:
-            _LOGGER.debug("(%s) Try to turn %s on", self.device.address, self.entity_description.command_type)
-            self.device.queue_send(self.device.handler.reqSetManualMode(True))
+        _LOGGER.debug(
+            "(%s) Try to turn %s on", self.device.address, self.entity_description.key
+        )
+        self._send(True)
 
     async def async_turn_off(self, **kwargs):
         """Turn the entity off."""
-        if self.entity_description.command_type == self.device.handler.GET_MANUAL_MODE_ENABLED:
-            self.device.queue_send(self.device.handler.reqSetManualMode(False))
+        self._send(False)
+
+    def _send(self, on: bool) -> None:
+        """Queue the set command for this switch."""
+        command = self.entity_description.set_command_func(self.device, on)
+        self.device.queue_send(command)
+        self._attr_is_on = on
+        self.async_write_ha_state()

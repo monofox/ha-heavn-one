@@ -9,6 +9,7 @@ from homeassistant.components.button import ButtonEntity, ButtonEntityDescriptio
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN
 from .entity import HeavnOneEntity
@@ -43,6 +44,9 @@ BUTTONS: tuple[HeavnOneButtonEntityDescription, ...] = (
     HeavnOneButtonEntityDescription(
         key="bio", translation_key="bio", command="reqToggleBio"
     ),
+    HeavnOneButtonEntityDescription(
+        key="sync_clock", translation_key="sync_clock", command=""
+    ),
 )
 
 
@@ -76,8 +80,18 @@ class HeavnOneButton(HeavnOneEntity, ButtonEntity):
 
     async def async_press(self) -> None:
         """Handle the button press: simulate the physical button on the lamp."""
+        _LOGGER.debug("(%s) Button %s pressed", self.device.address, self.entity_description.key)
+        if self.entity_description.key == "sync_clock":
+            handler = self.device.handler
+            utc_offset = dt_util.now().utcoffset()
+            offset_hours = (
+                round(utc_offset.total_seconds() / 3600) if utc_offset else 0
+            )
+            self.device.queue_send(handler.reqSetUtcTime())
+            self.device.queue_send(handler.reqSetUtcOffset(offset_hours))
+            self.device.queue_send(handler.reqSetSunCycleTime())
+            return
         command = getattr(
             self.device.handler, self.entity_description.command
         )()
-        _LOGGER.debug("(%s) Button %s pressed", self.device.address, self.entity_description.key)
         self.device.queue_send(command)

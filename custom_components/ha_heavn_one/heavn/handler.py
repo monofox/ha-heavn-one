@@ -269,8 +269,88 @@ class HeavnOneProtocolHandler:
 
     def reqSetManualMode(self, manualMode: bool = False):
         return self._buildCommand(
-            self.COMMAND_MANUAL, 1 if manualMode else 0
+            self.COMMAND_MANUAL, '1' if manualMode else '0'
         )
+
+    def reqQueryIntensity(self):
+        """Request the current intensity (percent) of all three sides."""
+        return self._buildCommand(self.COMMAND_QUARY_INTENSITY)
+
+    def reqGetMovement(self):
+        return self._buildCommand(self.GET_MOVEMENT)
+
+    def reqGetPresence(self):
+        return self._buildCommand(self.GET_PRESENCE)
+
+    def reqSetPresence(self, enabled: bool, timeout: int = 300):
+        return self._buildCommand(
+            self.SET_PRESENCE, f"{'1' if enabled else '0'}:{timeout}"
+        )
+
+    def reqGetUtcOffset(self):
+        return self._buildCommand(self.GET_UTC_OFFSET)
+
+    def reqGetLoadedPreset(self):
+        return self._buildCommand(self.GET_LOADED_PRESET)
+
+    def reqSetLoadedPreset(self, preset: int):
+        return self._buildCommand(self.SET_LOADED_PRESET, str(preset))
+
+    def reqGetLightOnTime(self):
+        return self._buildCommand(self.GET_LIGHT_ON_TIME)
+
+    def reqGetPoweredOnTime(self):
+        return self._buildCommand(self.GET_POWERED_ON_TIME)
+
+    def reqGetSideManual(self, side: int):
+        """Request the manual intensity/temperature settings of one side."""
+        return self._buildCommand(
+            self.COMMAND_SIDE_MANUAL_GET + self._padInteger(side, 2)
+        )
+
+    def reqSetSideManual(self, side: int, intensity: int, temperature: int):
+        """Set intensity (0-100) and temperature (0-100) of one side.
+
+        Enables manual mode, matching reqManualScene behaviour.
+        """
+        return self._buildCommand(
+            self.COMMAND_SIDE_MANUAL_SET
+            + self._padInteger(side, 2)
+            + self._padInteger(intensity, 3)
+            + self._padInteger(temperature, 3)
+        ) + self.reqSetManualMode(True)
+
+    def reqSetAirQualityLED(self, enabled: bool):
+        return self._buildCommand(
+            self.SET_AIR_QUALITY_LED_ENABLED, '1' if enabled else '0'
+        )
+
+    def reqSetGestureSensors(self, enabled: bool):
+        return self._buildCommand(
+            self.SET_GESTURE_SENSORS_ENABLED, '1' if enabled else '0'
+        )
+
+    def reqSetBluetoothAutoOff(self, enabled: bool):
+        return self._buildCommand(
+            self.SET_BLUETOOTH_AUTO_OFF_ENABLED, '1' if enabled else '0'
+        )
+
+    def reqSetCoworkingMode(self, enabled: bool):
+        return self._buildCommand(
+            self.SET_COWORKING_MODE_ENABLE, '1' if enabled else '0'
+        )
+
+    def reqGetAirQualityLED(self):
+        return self._buildCommand(self.GET_AIR_QUALITY_LED_ENABLED)
+
+    def reqGetGestureSensorsEnabled(self):
+        return self._buildCommand(self.GET_GESTURE_SENSORS_ENABLED)
+
+    def reqGetBluetoothAutoOff(self):
+        return self._buildCommand(self.GET_BLUETOOTH_AUTO_OFF_ENABLED)
+
+    def reqGetCoworkingMode(self):
+        return self._buildCommand(self.GET_COWORKING_MODE_ENABLE)
 
     def reqVideoMode(self):
         scene = [100, 60, 30, 15, 100, 65]
@@ -329,7 +409,7 @@ class HeavnOneProtocolHandler:
     def _buildCommand(self, cmd, parm=None, skipPrefix: bool = False):
         if not skipPrefix:
             cmd = self.PREFIX + cmd
-        if parm:
+        if parm is not None:
             cmd += parm
 
         return cmd.encode('ascii')
@@ -374,9 +454,9 @@ class HeavnOneProtocolHandler:
             return self.onSunDownAndDawnReceived(cmd[2:])
         if cmd[1] == self.GET_UTC_OFFSET:
             return self.onUtcOffsetReceived(cmd[2:])
-        if cmd[1] == self.RECEIVE_RTC_TIME:
+        if cmd[1] in [self.GET_UTC_TIME, self.RECEIVE_RTC_TIME]:
             return self.onUtcTimeReceived(cmd[2:])
-        if cmd[1] == self.SET_CHANNEL_DIRECT:
+        if cmd[1] in [self.GET_CHANNEL_DIRECT, self.SET_CHANNEL_DIRECT]:
             return self.onChannelDirectReceived(cmd[2:])
         if cmd[1:3] == self.GET_CO2:
             return self.onCO2Received(cmd[3:])
@@ -406,8 +486,30 @@ class HeavnOneProtocolHandler:
             return self.onLightSensor(cmd[3:])
         if cmd[1] == self.GET_MANUAL_MODE_ENABLED:
             return self.onManualMode(cmd[2:])
-        if cmd[1:3] == self.SET_PRESET_DATA:
+        if cmd[1:3] in [self.GET_PRESET_DATA, self.SET_PRESET_DATA]:
             return self.onPresetData(cmd[3:])
+        if cmd[1:3] in [
+            self.COMMAND_SIDE_MANUAL_GET,
+            self.COMMAND_SIDE_MANUAL_SET,
+        ]:
+            return self.onSideManualReceived(cmd[3:])
+        if cmd[1] == self.GET_LOADED_PRESET:
+            return self.onLoadedPresetReceived(cmd[2:])
+        if cmd[1] == self.PIR:
+            return self.onMovementReceived(cmd[2:])
+        if cmd[1:3] == self.GET_LIGHT_ON_TIME:
+            return self.onOnTimeReceived(self.GET_LIGHT_ON_TIME, cmd[3:])
+        if cmd[1:3] == self.GET_POWERED_ON_TIME:
+            return self.onOnTimeReceived(self.GET_POWERED_ON_TIME, cmd[3:])
+        if cmd[1:3] in [
+            self.GET_GESTURE_SENSORS_ENABLED,
+            self.GET_BLUETOOTH_AUTO_OFF_ENABLED,
+            self.GET_COWORKING_MODE_ENABLE,
+            self.GET_DEMO_MODE_ENABLED,
+            self.GET_LAMP_ALIGNMENT,
+            self.GET_COWORKING_DEFAULT_INTENSITY,
+        ]:
+            return self.onFlagReceived(cmd[1:3], cmd[3:])
 
         #raise Exception('Command unknown: {:s} / full: {:s}'.format(str(cmd[:2]), cmd))
         logging.error('Command unknown: {:s} / full: {:s}'.format(str(cmd[:2]), cmd))
@@ -486,14 +588,21 @@ class HeavnOneProtocolHandler:
         ))
         self.coffeeStep = coffeeStep
         self.relaxStep = relaxStep
+        return HeavnOneData(
+            self.GET_COFFEE_RELAX_ACTIVITY,
+            'dict',
+            {'coffee': coffeeStep, 'relax': relaxStep, 'intensity': intensity},
+        )
 
     def onLatitudeReceived(self, value):
         self.latitude = float(value[1:])
         logging.info('Latitude received: {:f}'.format(self.latitude))
+        return HeavnOneData(self.GET_LATITUDE, 'float', self.latitude)
 
     def onLongitudeReceived(self, value):
         self.longitude = float(value[1:])
         logging.info('Longitude received: {:f}'.format(self.longitude))
+        return HeavnOneData(self.GET_LONGITUDE, 'float', self.longitude)
 
     def onPresenceReceived(self, value):
         presActive, presSeconds = value.split(':')
@@ -503,10 +612,21 @@ class HeavnOneProtocolHandler:
             'enabled' if self.presenceEnabled else 'disabled',
             self.presenceTimeout
         ))
+        return HeavnOneData(
+            self.GET_PRESENCE,
+            'dict',
+            {'enabled': self.presenceEnabled, 'timeout': self.presenceTimeout},
+        )
 
     def onSunCycleTimeReceived(self, value):
-        #return self.onUtcTimeReceived(value)
-        pass
+        # Format: HHmmssddMMyy
+        try:
+            sunCycleTime = datetime.datetime.strptime(value, '%H%M%S%d%m%y')
+        except ValueError:
+            logging.warning('Invalid sun cycle time: {:s}'.format(value))
+            return None
+        logging.info('Sun cycle time received: {:s}'.format(str(sunCycleTime)))
+        return HeavnOneData(self.GET_SUN_CYCLE_TIME, 'datetime', sunCycleTime)
 
     def onUtcTimeReceived(self, value):
         """Time is provided as e.g. 20:29.06 which is in UTC"""
@@ -545,10 +665,19 @@ class HeavnOneProtocolHandler:
             self.sunDawn.strftime('%Y-%m-%d %H:%M:%S'),
             self.sunDown.strftime('%Y-%m-%d %H:%M:%S')
         ))
+        return HeavnOneData(
+            self.GET_SUN_DOWN_AND_DAWN,
+            'dict',
+            {
+                'dawn': self.sunDawn.strftime('%H:%M'),
+                'dusk': self.sunDown.strftime('%H:%M'),
+            },
+        )
 
     def onUtcOffsetReceived(self, value):
         self.utcOffset = int(value)
         logging.info('UTC offset received: {:d}'.format(self.utcOffset))
+        return HeavnOneData(self.GET_UTC_OFFSET, 'int', self.utcOffset)
 
     def onChannelDirectReceived(self, value):
         subI8 = int(value[0:1])
@@ -573,6 +702,9 @@ class HeavnOneProtocolHandler:
             self.onChannelBotCWReceived(subI9)
         else:
             raise Exception('Unknown channel: {:s}'.format(str(value)))
+        return HeavnOneData(
+            self.GET_CHANNEL_DIRECT, 'dict', {subI8: subI9}
+        )
 
     def onChannelTopWWReceived(self, value):
         logging.debug('Channel Top-WW: {:d}'.format(value))
@@ -674,3 +806,53 @@ class HeavnOneProtocolHandler:
         logging.debug('Preset data received for {:s}: intensity = {:d}, temperature = {:d}'.format(
             sideName, intensity, temperature)
         )
+        return HeavnOneData(
+            self.GET_PRESET_DATA,
+            'dict',
+            {'side': sideName, 'intensity': intensity, 'temperature': temperature},
+        )
+
+    def onSideManualReceived(self, value):
+        # Example: 00100050
+        #          ^^ side (0 = up, 1 = bio, 2 = down)
+        #            ^^^ intensity
+        #               ^^^ temperature
+        try:
+            side = int(value[0:2])
+            intensity = int(value[2:5])
+            temperature = int(value[5:8])
+        except ValueError:
+            side = int(value[0])
+            intensity = int(value[1:4])
+            temperature = int(value[4:7])
+        sideName = self.SIDES[side]
+        logging.debug(
+            'Side manual received for {:s}: intensity = {:d}, temperature = {:d}'.format(
+                sideName, intensity, temperature
+            )
+        )
+        return HeavnOneData(
+            self.COMMAND_SIDE_MANUAL_GET,
+            'dict',
+            {'side': sideName, 'intensity': intensity, 'temperature': temperature},
+        )
+
+    def onLoadedPresetReceived(self, value):
+        preset = int(value)
+        logging.debug('Loaded preset: {:d}'.format(preset))
+        return HeavnOneData(self.GET_LOADED_PRESET, 'int', preset)
+
+    def onMovementReceived(self, value):
+        motion = int(value)
+        logging.debug('Movement: {:d}'.format(motion))
+        return HeavnOneData(self.PIR, 'int', motion)
+
+    def onOnTimeReceived(self, cmd, value):
+        seconds = int(value)
+        logging.debug('On time ({:s}): {:d}s'.format(cmd, seconds))
+        return HeavnOneData(cmd, 'int', seconds)
+
+    def onFlagReceived(self, cmd, value):
+        flag = int(value)
+        logging.debug('Flag {:s}: {:d}'.format(cmd, flag))
+        return HeavnOneData(cmd, 'int', flag)

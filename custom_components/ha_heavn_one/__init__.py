@@ -23,7 +23,14 @@ from homeassistant.exceptions import ConfigEntryNotReady
 from .const import DOMAIN
 from .heavn import HeavnOneDevice
 
-PLATFORMS: list[Platform] = [Platform.BUTTON, Platform.SENSOR, Platform.SWITCH]
+PLATFORMS: list[Platform] = [
+    Platform.BINARY_SENSOR,
+    Platform.BUTTON,
+    Platform.LIGHT,
+    Platform.NUMBER,
+    Platform.SENSOR,
+    Platform.SWITCH,
+]
 
 RECONNECT_DELAY = 30.0
 

@@ -39,6 +39,9 @@
       },
       "bio": {
         "name": "Bio"
+      },
+      "sync_clock": {
+        "name": "Sync clock"
       }
     }
   }
