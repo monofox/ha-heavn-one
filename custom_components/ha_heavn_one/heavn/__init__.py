@@ -1,4 +1,5 @@
 from __future__ import annotations
+
 from .handler import HeavnOneData, HeavnOneProtocolHandler
 from .models import HeavnOneBluetoothDeviceData, HeavnOneDevice
 

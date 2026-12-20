@@ -62,10 +62,10 @@ class HeavnOneConfigFlow(ConfigFlow, domain=DOMAIN):
             _LOGGER.debug("no ble_device in _get_device_data")
             raise HeavnOneDeviceUpdateError("No ble_device")
 
-        heavn = HeavnOneBluetoothDeviceData(_LOGGER)
+        device = HeavnOneBluetoothDeviceData(_LOGGER)
 
         try:
-            data = await heavn.update_device(ble_device)
+            data = await device.update_device(ble_device)
             data.name = (
                 discovery_info.advertisement.local_name
                 or ble_device.name
@@ -80,11 +80,11 @@ class HeavnOneConfigFlow(ConfigFlow, domain=DOMAIN):
                 err,
             )
             raise HeavnOneDeviceUpdateError("Failed getting device data") from err
-        except Exception as err:
-            _LOGGER.error(
-                "Unknown error occurred from %s: %s", discovery_info.address, err
+        except Exception:
+            _LOGGER.exception(
+                "Unknown error occurred from %s", discovery_info.address
             )
-            raise err
+            raise
         return data
 
     async def async_step_bluetooth(
@@ -99,7 +99,7 @@ class HeavnOneConfigFlow(ConfigFlow, domain=DOMAIN):
             device = await self._get_device_data(discovery_info)
         except HeavnOneDeviceUpdateError:
             return self.async_abort(reason="cannot_connect")
-        except Exception:  # pylint: disable=broad-except
+        except Exception:  # pylint: disable=broad-except  # noqa: BLE001
             return self.async_abort(reason="unknown")
 
         name = get_name(device)
@@ -115,7 +115,9 @@ class HeavnOneConfigFlow(ConfigFlow, domain=DOMAIN):
         if user_input is not None:
             return self.async_create_entry(
                 title=self.context["title_placeholders"]["name"],
-                data={CONF_ADDRESS: self._discovered_device.discovery_info.address},
+                data={
+                    CONF_ADDRESS: self._discovered_device.discovery_info.address,
+                },
             )
 
         self._set_confirm_only()
@@ -171,8 +173,10 @@ class HeavnOneConfigFlow(ConfigFlow, domain=DOMAIN):
             try:
                 device = await self._get_device_data(discovery_info)
             except HeavnOneDeviceUpdateError:
+                _LOGGER.info("Could not get device data: %s", address)
+                # try a different one
                 continue
-            except Exception:  # pylint: disable=broad-except
+            except Exception:  # pylint: disable=broad-except  # noqa: BLE001
                 return self.async_abort(reason="unknown")
             name = get_name(device)
             self._discovered_devices[address] = Discovery(name, discovery_info, device)

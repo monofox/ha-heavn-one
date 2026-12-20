@@ -1,13 +1,17 @@
 from __future__ import annotations
+
 import asyncio
+import contextlib
 import dataclasses
 import logging
 import time
+import uuid
 
 from typing import Any, Callable, TypeVar, cast
 
 from bleak import BleakClient, BleakError
 from bleak.backends.device import BLEDevice
+from bleak.backends.scanner import AdvertisementData
 from bleak_retry_connector import clear_cache, establish_connection
 
 from .handler import HeavnOneData, HeavnOneProtocolHandler
@@ -16,6 +20,7 @@ _LOGGER = logging.getLogger(__name__)
 
 WrapFuncType = TypeVar("WrapFuncType", bound=Callable[..., Any])
 
+
 class BleakCharacteristicMissing(BleakError):
     """Raised when a characteristic is missing from a service."""
 
@@ -23,14 +28,18 @@ class BleakCharacteristicMissing(BleakError):
 class BleakServiceMissing(BleakError):
     """Raised when a service is missing."""
 
+
 class BleakInvalidDevice(BleakError):
-    """Raised when the found device is probably not an HeavnOne"""
+    """Raised when the found device is probably not an HeavnOne."""
+
 
 UART_WRITE_UUID = "6e400002-b5a3-f393-e0a9-e50e24dcca9e"
 UART_READ_UUID = "6e400003-b5a3-f393-e0a9-e50e24dcca9e"
 
 RESPONSE_TIMEOUT = 10.0
 RESPONSE_IDLE_TIMEOUT = 1.0
+DEVICE_INFO_TIMEOUT = 20.0
+METRICS_INTERVAL = 10.0
 
 # Maps the (canonical) command of a HeavnOneData response to a key in
 # HeavnOneDevice.sensors. Metrics responses are normalized to their GET_*
@@ -44,9 +53,16 @@ CMD_TO_SENSOR_KEY = {
     HeavnOneProtocolHandler.GET_LIGHT_SENSOR: "illuminance",
 }
 
+
 @dataclasses.dataclass
 class HeavnOneDevice:
-    """Response data with information about the HEAVN One device"""
+    """A HEAVN One device holding a persistent BLE connection.
+
+    Note: the dataclass-generated __init__ is skipped because a custom
+    __init__ is defined, so every runtime attribute must be set there —
+    dataclass field defaults (like ``sensors``' default_factory) are never
+    applied otherwise.
+    """
 
     hw_version: str = ""
     sw_version: str = ""
@@ -55,10 +71,218 @@ class HeavnOneDevice:
     identifier: str = ""
     address: str = ""
     sensors: dict[str, str | int | float | None] = dataclasses.field(
-        default_factory=lambda: {}
+        default_factory=dict
     )
+    rssi: int = 0
+    connectable: bool = True
+
+    def __init__(self) -> None:
+        self._handler = HeavnOneProtocolHandler()
+        self._send_queue: asyncio.Queue[bytes | None] = asyncio.Queue()
+        self._callbacks: dict[str, Callable[[HeavnOneData], None]] = {}
+        self._client: BleakClient | None = None
+        self._ble_device: BLEDevice | None = None
+        self._info_complete = asyncio.Event()
+        self.sensors: dict[str, str | int | float | None] = {}
+        self.uuid = uuid.uuid4()
+
+    @property
+    def handler(self) -> HeavnOneProtocolHandler:
+        """Return the protocol handler."""
+        return self._handler
+
+    @property
+    def ble_device(self) -> BLEDevice | None:
+        """Return the last known BLEDevice."""
+        return self._ble_device
+
+    @property
+    def connected(self) -> bool:
+        """Return True if the BLE connection is up."""
+        return self._client is not None and self._client.is_connected
+
+    def poll_needed(self, last_poll_time: float | None) -> bool:
+        """Return if poll is needed."""
+        return False
+
+    def handle_notify(self, handle: int, data: bytearray) -> None:
+        """Parse '$'-framed notifications and dispatch to callbacks."""
+        for frame in bytes(data).split(b"$"):
+            if not frame:
+                continue
+            try:
+                dataPoint = self._handler.handleResponse(b"$" + frame)
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.debug(
+                    "(%s) Failed to parse response %r: %s", self.address, frame, err
+                )
+                continue
+            if dataPoint is None:
+                continue
+
+            with contextlib.suppress(KeyError):
+                self._callbacks[dataPoint.cmd](dataPoint)
+
+            # specific data should be updated directly here.
+            if dataPoint.cmd == self._handler.GET_NAME:
+                self.name = dataPoint.dataValue
+            elif dataPoint.cmd == self._handler.GET_SERIAL_NUMBER:
+                self.serial_number = dataPoint.dataValue
+            elif dataPoint.cmd == self._handler.GET_VERSION:
+                self.sw_version = dataPoint.dataValue
+            elif dataPoint.cmd == self._handler.GET_MAIN_PCB_FIRMWARE_VERSION:
+                self.hw_version = dataPoint.dataValue
+
+            if (
+                self.name
+                and self.serial_number
+                and self.hw_version
+                and self.sw_version
+            ):
+                self._info_complete.set()
+
+            _LOGGER.debug("(%s) Got data: %s", self.address, dataPoint)
+
+    def register_sensor_callback(
+        self, cmdtype: str, callback: Callable[[HeavnOneData], None]
+    ) -> None:
+        """Register a callback to be fired when a response for cmdtype arrives."""
+        self._callbacks[cmdtype] = callback
+
+    async def connect(self, device: BLEDevice) -> None:
+        """Connect to the device and subscribe to the UART characteristic."""
+        self._ble_device = device
+        self._client = await establish_connection(
+            BleakClient,
+            device,
+            self.address,
+            disconnected_callback=self.handle_disconnect,
+        )
+        await self._client.start_notify(UART_READ_UUID, self.handle_notify)
+
+    def status_query(self) -> None:
+        """Queue a metrics request (called on manual entity refresh)."""
+        self.queue_send(self._handler.reqGetMetrics())
+
+    async def collect_device_info(self, timeout: float = DEVICE_INFO_TIMEOUT) -> None:
+        """Query basic device info and wait until it has been received."""
+        self._info_complete.clear()
+        self.queue_send(self._handler.reqVersion())
+        self.queue_send(self._handler.reqName())
+        self.queue_send(self._handler.reqSerialNumber())
+        self.queue_send(self._handler.reqHwVersion())
+
+        sender = asyncio.create_task(self.send_loop())
+        try:
+            await asyncio.wait_for(self._info_complete.wait(), timeout)
+        except TimeoutError:
+            _LOGGER.warning(
+                "(%s) Timed out waiting for device info "
+                "(name=%r serial=%r hw=%r sw=%r)",
+                self.address,
+                self.name,
+                self.serial_number,
+                self.hw_version,
+                self.sw_version,
+            )
+        finally:
+            sender.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await sender
+
+    async def _collect_metrics(self) -> None:
+        """Collect static info once, then poll metrics periodically."""
+        self.queue_send(self._handler.reqButtonStates())
+        self.queue_send(self._handler.reqGetSunCycleTime())
+        self.queue_send(self._handler.reqGetSunDownAndDawn())
+        self.queue_send(self._handler.reqCoffeeRelaxActivity())
+        self.queue_send(self._handler.reqUtcTime())
+        while True:
+            self.queue_send(self._handler.reqGetMetrics())
+            self.queue_send(self._handler.reqAirQualityLED())
+            self.queue_send(self._handler.reqLightSensor())
+            self.queue_send(self._handler.reqGetManualModeState())
+            await asyncio.sleep(METRICS_INTERVAL)
+
+    async def run(self) -> None:
+        """Run the send loop and metrics collection until disconnect."""
+        tasks = {
+            asyncio.create_task(self.send_loop()),
+            asyncio.create_task(self._collect_metrics()),
+        }
+        try:
+            done, pending = await asyncio.wait(
+                tasks, return_when=asyncio.FIRST_COMPLETED
+            )
+            for task in pending:
+                task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.gather(*pending)
+            for task in done:
+                if (exc := task.exception()) is not None:
+                    raise exc
+        finally:
+            await self.disconnect()
+
+    async def disconnect(self) -> None:
+        """Stop notifications and disconnect."""
+        client, self._client = self._client, None
+        if client is not None and client.is_connected:
+            with contextlib.suppress(BleakError):
+                await client.stop_notify(UART_READ_UUID)
+            with contextlib.suppress(BleakError):
+                await client.disconnect()
+
+    def handle_disconnect(self, client: BleakClient) -> None:
+        """Handle an unexpected disconnect."""
+        _LOGGER.warning("Device %s disconnected", client.address)
+        self._client = None
+        self.stop_loop()
+
+    async def send_loop(self) -> None:
+        """Write queued commands to the device until stopped."""
+        while True:
+            data = await self._send_queue.get()
+            if data is None:
+                break  # Let future end on shutdown
+            if self._client is None or not self._client.is_connected:
+                raise BleakError("Cannot send command: not connected")
+            _LOGGER.debug('(%s) Sending: %s', self.address, data)
+            await self._client.write_gatt_char(UART_WRITE_UUID, data, True)
+
+    def stop_loop(self) -> None:
+        """Stop the send loop."""
+        _LOGGER.info('(%s) Stopping Bluetooth event loop', self.address)
+        self._send_queue.put_nowait(None)
+
+    def queue_send(self, data: bytes) -> None:
+        """Queue a command to be sent to the device."""
+        self._send_queue.put_nowait(data)
+
+    def update_from_advertisement(
+        self,
+        ble_device: BLEDevice,
+        advertisement: AdvertisementData,
+    ) -> None:
+        """Update the device reference and info from a new advertisement."""
+        self._ble_device = ble_device
+        self.rssi = ble_device.rssi
+        if ble_device.name:
+            self.name = ble_device.name
+
+    @classmethod
+    def fromDevice(cls, device: BLEDevice) -> HeavnOneDevice:
+        """Create a HeavnOneDevice from a BLEDevice."""
+        self = cls()
+        self.name = device.name or device.address
+        self.address = device.address
+        self._ble_device = device
+
+        return self
+
 
 class HeavnOneBluetoothDeviceData:
+    """Short-lived client used to probe a device during the config flow."""
 
     def __init__(
         self,
@@ -116,7 +340,7 @@ class HeavnOneBluetoothDeviceData:
                 continue
             try:
                 data = self._handler.handleResponse(b"$" + frame)
-            except Exception as err:
+            except Exception as err:  # noqa: BLE001
                 self.logger.debug("Failed to parse response %r: %s", frame, err)
                 continue
             if data is not None:
@@ -226,7 +450,7 @@ class HeavnOneBluetoothDeviceData:
             self._address = ble_device.address
 
             device = HeavnOneDevice()
-            device.name = ble_device.name or ""
+            device.name = ble_device.name or ble_device.address
             device.address = ble_device.address
             try:
                 device = await self._read_device(client, device)
@@ -238,20 +462,3 @@ class HeavnOneBluetoothDeviceData:
                     pass
 
             return device
-
-    async def async_send_command(self, ble_device: BLEDevice, command: bytes) -> None:
-        """Connect to the device and write a single command."""
-        async with self._lock:
-            client = await establish_connection(
-                BleakClient, ble_device, ble_device.name or ble_device.address
-            )
-            self._client = client
-            self._address = ble_device.address
-            try:
-                await client.write_gatt_char(UART_WRITE_UUID, command)
-            finally:
-                self._client = None
-                try:
-                    await client.disconnect()
-                except BleakError:
-                    pass

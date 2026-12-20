@@ -2,26 +2,22 @@
 
 from __future__ import annotations
 
-import dataclasses
+from dataclasses import dataclass
 import logging
 
-from . import HeavnOneConfigEntry, heavn_device_info
-from .heavn import HeavnOneBluetoothDeviceData, HeavnOneDevice
-
-from homeassistant.components import bluetooth
 from homeassistant.components.button import ButtonEntity, ButtonEntityDescription
+from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
-from homeassistant.helpers.update_coordinator import (
-    CoordinatorEntity,
-    DataUpdateCoordinator,
-)
+
+from .const import DOMAIN
+from .entity import HeavnOneEntity
+from .heavn import HeavnOneDevice
 
 _LOGGER = logging.getLogger(__name__)
 
 
-@dataclasses.dataclass(frozen=True, kw_only=True)
+@dataclass(frozen=True, kw_only=True)
 class HeavnOneButtonEntityDescription(ButtonEntityDescription):
     """Describes a HEAVN One button entity."""
 
@@ -52,52 +48,36 @@ BUTTONS: tuple[HeavnOneButtonEntityDescription, ...] = (
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    entry: HeavnOneConfigEntry,
+    entry: ConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    runtime_data = entry.runtime_data
-    coordinator = runtime_data.coordinator
+    device: HeavnOneDevice = hass.data[DOMAIN][entry.entry_id]
 
     async_add_entities(
-        HeavnOneButton(
-            coordinator, runtime_data.device_data, coordinator.data, description
-        )
-        for description in BUTTONS
+        HeavnOneButton(device, entry, description) for description in BUTTONS
     )
 
 
-class HeavnOneButton(
-    CoordinatorEntity[DataUpdateCoordinator[HeavnOneDevice]], ButtonEntity
-):
+class HeavnOneButton(HeavnOneEntity, ButtonEntity):
+    """Button entity simulating a physical button press on the lamp."""
+
     entity_description: HeavnOneButtonEntityDescription
-    _attr_has_entity_name = True
 
     def __init__(
         self,
-        coordinator: DataUpdateCoordinator,
-        device_data: HeavnOneBluetoothDeviceData,
         device: HeavnOneDevice,
+        entry: ConfigEntry,
         entity_description: HeavnOneButtonEntityDescription,
     ) -> None:
-        super().__init__(coordinator)
-        self.entity_description = entity_description
-        self._device_data = device_data
-        self._address = device.address
-
-        self._attr_unique_id = f"{device.address}_{entity_description.key}"
-        self._attr_device_info = heavn_device_info(device)
+        """Initialize the button entity."""
+        super().__init__(
+            device, entry, entity_description, unique_id_suffix=entity_description.key
+        )
 
     async def async_press(self) -> None:
         """Handle the button press: simulate the physical button on the lamp."""
-        ble_device = bluetooth.async_ble_device_from_address(
-            self.hass, self._address
-        )
-        if ble_device is None:
-            raise HomeAssistantError(
-                f"HEAVN One device {self._address} not found"
-            )
         command = getattr(
-            self._device_data.handler, self.entity_description.command
+            self.device.handler, self.entity_description.command
         )()
-        await self._device_data.async_send_command(ble_device, command)
-        await self.coordinator.async_request_refresh()
+        _LOGGER.debug("(%s) Button %s pressed", self.device.address, self.entity_description.key)
+        self.device.queue_send(command)

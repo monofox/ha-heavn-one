@@ -1,100 +1,135 @@
 """The HEAVN One BLE integration."""
 from __future__ import annotations
 
-import dataclasses
-from datetime import timedelta
+import asyncio
 import logging
 
-from .heavn import HeavnOneBluetoothDeviceData, HeavnOneDevice
-
-from homeassistant.components import bluetooth
-from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import CONF_ADDRESS, Platform
-from homeassistant.core import HomeAssistant
-from homeassistant.helpers.device_registry import CONNECTION_BLUETOOTH
-from homeassistant.helpers.entity import DeviceInfo
-from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+from bleak import BleakError
 from bleak_retry_connector import close_stale_connections_by_address
 
-from .const import DEFAULT_SCAN_INTERVAL, DOMAIN
+from homeassistant.components import bluetooth
+from homeassistant.components.bluetooth import (
+    BluetoothCallbackMatcher,
+    BluetoothChange,
+    BluetoothScanningMode,
+    BluetoothServiceInfoBleak,
+    async_register_callback,
+)
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import CONF_ADDRESS, Platform
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import ConfigEntryNotReady
 
-PLATFORMS: list[Platform] = [Platform.BUTTON, Platform.SENSOR]
+from .const import DOMAIN
+from .heavn import HeavnOneDevice
+
+PLATFORMS: list[Platform] = [Platform.BUTTON, Platform.SENSOR, Platform.SWITCH]
+
+RECONNECT_DELAY = 30.0
 
 _LOGGER = logging.getLogger(__name__)
 
 
-@dataclasses.dataclass
-class HeavnOneRuntimeData:
-    """Runtime data stored on the config entry."""
-
-    coordinator: DataUpdateCoordinator[HeavnOneDevice]
-    device_data: HeavnOneBluetoothDeviceData
-
-
-HeavnOneConfigEntry = ConfigEntry[HeavnOneRuntimeData]
-
-
-def heavn_device_info(device: HeavnOneDevice) -> DeviceInfo:
-    """Return device info shared by all entities of this device."""
-    name = " ".join(
-        dict.fromkeys(
-            part for part in (device.name, device.identifier) if part
-        )
-    ) or "HEAVN One"
-    return DeviceInfo(
-        connections={(CONNECTION_BLUETOOTH, device.address)},
-        identifiers={(DOMAIN, device.address)},
-        name=name,
-        manufacturer="HEAVN",
-        model="HEAVN One",
-        serial_number=device.serial_number or None,
-        hw_version=device.hw_version or None,
-        sw_version=device.sw_version or None,
-    )
-
-
-async def async_setup_entry(hass: HomeAssistant, entry: HeavnOneConfigEntry) -> bool:
+async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up HEAVN One BLE device from a config entry."""
-    address = entry.data.get(CONF_ADDRESS, entry.unique_id)
+    address = entry.data.get(CONF_ADDRESS) or entry.unique_id
     if not address:
         _LOGGER.error("Config entry %s has no device address", entry.entry_id)
         return False
     await close_stale_connections_by_address(address)
 
-    device_data = HeavnOneBluetoothDeviceData(_LOGGER)
+    ble_device = bluetooth.async_ble_device_from_address(hass, address)
+    if not ble_device:
+        raise ConfigEntryNotReady(
+            f"Could not find HEAVN One device with address {address}"
+        )
 
-    async def _async_update_method() -> HeavnOneDevice:
-        """Get data from HEAVN One BLE."""
-        ble_device = bluetooth.async_ble_device_from_address(hass, address)
-        if not ble_device:
-            raise UpdateFailed(
-                f"Could not find HEAVN One device with address {address}"
-            )
-
-        try:
-            return await device_data.update_device(ble_device)
-        except Exception as err:
-            raise UpdateFailed(f"Unable to fetch data: {err}") from err
-
-    coordinator = DataUpdateCoordinator(
-        hass,
-        _LOGGER,
-        name=DOMAIN,
-        update_method=_async_update_method,
-        update_interval=timedelta(seconds=DEFAULT_SCAN_INTERVAL),
+    device = HeavnOneDevice.fromDevice(ble_device)
+    try:
+        await device.connect(ble_device)
+    except BleakError as err:
+        raise ConfigEntryNotReady(
+            f"Could not connect to HEAVN One at {address}"
+        ) from err
+    await device.collect_device_info()
+    _LOGGER.info(
+        "(%s) Device information collected, serial: %s",
+        device.address,
+        device.serial_number,
     )
 
-    await coordinator.async_config_entry_first_refresh()
+    # Keep the BLEDevice reference updated so reconnects can use a fresh one
+    @callback
+    def async_update_ble_device(
+        service_info: BluetoothServiceInfoBleak, change: BluetoothChange
+    ) -> None:
+        """Update the BLEDevice."""
+        _LOGGER.debug("(%s) New BLE device found", service_info.address)
+        device.update_from_advertisement(
+            service_info.device, service_info.advertisement
+        )
 
-    entry.runtime_data = HeavnOneRuntimeData(
-        coordinator=coordinator, device_data=device_data
+    entry.async_on_unload(
+        async_register_callback(
+            hass,
+            async_update_ble_device,
+            BluetoothCallbackMatcher(address=address),
+            BluetoothScanningMode.ACTIVE,
+        )
     )
+    entry.async_on_unload(entry.add_update_listener(_async_update_listener))
+
+    hass.data.setdefault(DOMAIN, {})[entry.entry_id] = device
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+
+    entry.async_create_background_task(
+        hass,
+        _async_device_loop(hass, device, address),
+        f"{DOMAIN}-{address}",
+    )
 
     return True
 
 
-async def async_unload_entry(hass: HomeAssistant, entry: HeavnOneConfigEntry) -> bool:
+async def _async_device_loop(
+    hass: HomeAssistant, device: HeavnOneDevice, address: str
+) -> None:
+    """Keep the device connected and running, reconnecting on failure."""
+    while True:
+        try:
+            if not device.connected:
+                ble_device = device.ble_device or (
+                    bluetooth.async_ble_device_from_address(hass, address)
+                )
+                if ble_device is None:
+                    _LOGGER.debug(
+                        "(%s) No BLE device available, retrying in %.0fs",
+                        address,
+                        RECONNECT_DELAY,
+                    )
+                    await asyncio.sleep(RECONNECT_DELAY)
+                    continue
+                await device.connect(ble_device)
+            await device.run()
+        except asyncio.CancelledError:
+            raise
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.warning("(%s) Device loop error: %s", address, err)
+            await device.disconnect()
+        await asyncio.sleep(RECONNECT_DELAY)
+
+
+async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Handle options update."""
+    await hass.config_entries.async_reload(entry.entry_id)
+
+
+async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a config entry."""
-    return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    if unload_ok := await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
+        device: HeavnOneDevice | None = hass.data[DOMAIN].pop(entry.entry_id, None)
+        if device is not None:
+            await device.disconnect()
+
+    return unload_ok

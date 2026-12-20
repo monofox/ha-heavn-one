@@ -3,7 +3,16 @@
     "name": "HEAVN One",
     "bluetooth": [
         {
-            "service_uuid": "6e400001-b5a3-f393-e0a9-e50e24dcca9e"
+            "service_data_uuid": "6e400001-b5a3-f393-e0a9-e50e24dcca9e",
+            "connectable": true
+        },
+        {
+            "service_uuid": "6e400001-b5a3-f393-e0a9-e50e24dcca9e",
+            "connectable": true
+        },
+        {
+            "local_name": "HEAVN*",
+            "connectable": true
         }
     ],
     "codeowners": [
@@ -13,12 +22,12 @@
     "dependencies": ["bluetooth"],
     "documentation": "https://git.monobear.eu/mono/ha-heavn-one/",
     "integration_type": "device",
-    "iot_class": "local_polling",
+    "iot_class": "local_push",
     "issue_tracker": "https://git.monobear.eu/mono/ha-heavn-one/-/issues",
     "loggers": [
         "heavn"
     ],
-    "quality_scale": "platinum",
+    "quality_scale": "custom",
     "requirements": [
         "bleak>=0.20.0"
     ],
